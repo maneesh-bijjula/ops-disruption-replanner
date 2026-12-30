@@ -17,7 +17,7 @@ from app.models import (
     utc_now_iso,
 )
 from app.parser import parse_disruption_text
-from app.solver import ArcData, DisruptionData, HubData, OrderData, SolverWeights, solve_replan
+from app.solver import ArcData, DisruptionData, HubData, OrderData, SolverWeights, VehicleData, solve_replan
 
 HUB_DEFS = [
     ("LAX", "Los Angeles Port Hub", "US-WEST", 33.94, -118.41, 130),
@@ -61,16 +61,17 @@ ARC_DEFS = [
 ]
 
 VEHICLE_DEFS = [
-    ("V-01", "Sunbelt Trucking", "LAX", "ground", 40, 48),
-    ("V-02", "Mesa Linehaul", "LAX", "ground", 35, 48),
-    ("V-03", "Pacific Freight", "LAX", "ground", 30, 48),
-    ("V-04", "Cascade Carriers", "OAK", "ground", 38, 48),
-    ("V-05", "Heartland Haul", "DEN", "ground", 45, 48),
-    ("V-06", "Heartland Haul", "DFW", "ground", 45, 48),
-    ("V-07", "Midwest Direct", "ORD", "ground", 42, 48),
-    ("V-08", "Keystone Freight", "ORD", "ground", 40, 48),
-    ("AIR-01", "AeroCargo Spot", "LAX", "air", 30, 24),
-    ("AIR-02", "Delta Cargo", "DFW", "air", 30, 24),
+    # (id, carrier, home_hub, mode, cap_units, max_shift_hr, reefer)
+    ("V-01", "Sunbelt Trucking", "LAX", "ground", 40, 48, True),
+    ("V-02", "Mesa Linehaul", "LAX", "ground", 35, 48, False),
+    ("V-03", "Pacific Freight", "LAX", "ground", 30, 48, True),
+    ("V-04", "Cascade Carriers", "OAK", "ground", 38, 48, False),
+    ("V-05", "Heartland Haul", "DEN", "ground", 45, 48, True),
+    ("V-06", "Heartland Haul", "DFW", "ground", 45, 48, False),
+    ("V-07", "Midwest Direct", "ORD", "ground", 42, 48, True),
+    ("V-08", "Keystone Freight", "ORD", "ground", 40, 48, False),
+    ("AIR-01", "AeroCargo Spot", "LAX", "air", 30, 24, True),
+    ("AIR-02", "Delta Cargo", "DFW", "air", 30, 24, True),
 ]
 
 # (id, customer, origin, dest, units, priority, rev_cents, sla_hr, late_pen_hr_cents, cold_chain, baseline_arc_ids)
@@ -119,8 +120,8 @@ def seed_if_empty(db: Session) -> None:
             transit_hours=transit, cost_usd_cents=cost, capacity_units=cap, active=True,
         ))
 
-    for vid, carrier, home, mode, cap, shift in VEHICLE_DEFS:
-        db.add(Vehicle(id=vid, carrier=carrier, home_hub=home, mode=mode, capacity_units=cap, max_shift_hours=shift))
+    for vid, carrier, home, mode, cap, shift, reefer in VEHICLE_DEFS:
+        db.add(Vehicle(id=vid, carrier=carrier, home_hub=home, mode=mode, capacity_units=cap, max_shift_hours=shift, reefer=reefer))
 
     arc_lookup = {a[0]: a for a in ARC_DEFS}
     for oid, cust, orig, dest, units, prio, rev, sla, pen, cold, base_arcs in ORDER_DEFS:
@@ -164,6 +165,7 @@ def seed_if_empty(db: Session) -> None:
             for d in db.execute(select(DisruptionEvent)).scalars().all()
         ],
         weights=SolverWeights(),
+        vehicles=[VehicleData(v[0], v[1], v[2], v[3], v[4], v[5], True, v[6]) for v in VEHICLE_DEFS],
     )
     prev_snap = [
         {"order_id": o[0], "hubs": [o[2]] + [arc_lookup[a][2] for a in o[10]], "arc_ids": list(o[10]), "mode": "ground", "eta_hours": sum(arc_lookup[a][5] for a in o[10])}

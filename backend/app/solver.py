@@ -47,6 +47,18 @@ class OrderData:
 
 
 @dataclass
+class VehicleData:
+    id: str
+    carrier: str
+    home_hub: str
+    mode: str  # ground | air
+    capacity_units: int
+    max_shift_hours: int = 48
+    available: bool = True
+    reefer: bool = False
+
+
+@dataclass
 class DisruptionData:
     id: str
     kind: str
@@ -109,6 +121,7 @@ def apply_disruptions(
     hubs: list[HubData],
     arcs: list[ArcData],
     disruptions: list[DisruptionData],
+    vehicles: list[VehicleData] | None = None,
 ) -> tuple[dict[str, HubData], dict[str, ArcData]]:
     hub_map = {
         h.code: HubData(h.code, h.throughput_capacity, h.congestion_delay_hours)
@@ -121,6 +134,7 @@ def apply_disruptions(
         )
         for a in arcs
     }
+    veh_map = {v.id: v for v in vehicles} if vehicles else {}
     for d in disruptions:
         # Never apply quarantined prompt-injection events automatically to solver constraints.
         if not d.active or d.prompt_injection_flagged:
@@ -140,7 +154,9 @@ def apply_disruptions(
                 factor = max(0, min(100, d.capacity_pct_remaining)) / 100.0
                 hub_map[d.affected_hub].throughput_capacity = int(math.floor(hub_map[d.affected_hub].throughput_capacity * factor))
         elif d.kind == "CARRIER_OUTAGE":
-            # Halve ground capacity along arcs served by affected carrier/vehicle hub and add delay.
+            # Take referenced vehicle offline in-place for the solver call.
+            if d.affected_vehicle_id and d.affected_vehicle_id in veh_map:
+                veh_map[d.affected_vehicle_id].available = False
             if d.affected_arc_id in arc_map:
                 arc_map[d.affected_arc_id].extra_delay_hours += max(8, d.delay_hours)
                 arc_map[d.affected_arc_id].capacity_units = int(arc_map[d.affected_arc_id].capacity_units * 0.5)
@@ -311,11 +327,40 @@ def solve_replan(
     orders: list[OrderData],
     disruptions: list[DisruptionData],
     weights: SolverWeights | None = None,
+    vehicles: list[VehicleData] | None = None,
 ) -> SolveResult:
     """Solve global multi-commodity disruption replanning via Google OR-Tools CP-SAT."""
     w = weights or SolverWeights()
     t0 = time.perf_counter()
-    hub_map, arc_map = apply_disruptions(hubs, arcs, disruptions)
+    # Copy vehicles so outage disabling never mutates caller objects.
+    veh_list = [
+        VehicleData(v.id, v.carrier, v.home_hub, v.mode, v.capacity_units, v.max_shift_hours, v.available, v.reefer)
+        for v in (vehicles or [])
+    ]
+    hub_map, arc_map = apply_disruptions(hubs, arcs, disruptions, veh_list)
+
+    # Index active vehicles for reefer compatibility and deterministic assignment reporting.
+    active_vehicles = [v for v in veh_list if v.available]
+
+    def _pick_vehicle(origin: str, mode: str, cold_chain: bool, used_cap: dict[str, int], units: int) -> str:
+        eff_mode = "air" if mode == "air" else "ground"
+        ranked = sorted(
+            active_vehicles,
+            key=lambda v: (
+                0 if v.home_hub == origin else 1,
+                0 if v.mode == eff_mode else 1,
+                0 if (not cold_chain or v.reefer or v.mode == "air") else 1,
+                used_cap.get(v.id, 0),
+                v.id,
+            ),
+        )
+        for v in ranked:
+            if cold_chain and not (v.reefer or v.mode == "air"):
+                continue
+            if used_cap.get(v.id, 0) + units <= v.capacity_units * 2:
+                used_cap[v.id] = used_cap.get(v.id, 0) + units
+                return v.id
+        return ranked[0].id if ranked else ""
 
     adj: dict[str, list[ArcData]] = defaultdict(list)
     for a in arc_map.values():
@@ -366,6 +411,18 @@ def solve_replan(
         if hcode in hub_map:
             model.Add(sum(exprs) <= hub_map[hcode].throughput_capacity)
 
+    # Enforce cold-chain & aggregate fleet capacity pool when vehicles are provided.
+    if veh_list:
+        reefer_air_pool = sum(v.capacity_units * 2 for v in active_vehicles if v.reefer or v.mode == "air")
+        cold_exprs = [
+            x_vars[(o.id, idx)] * o.units
+            for o in orders
+            if o.cold_chain
+            for idx in range(len(candidates[o.id]))
+        ]
+        if cold_exprs:
+            model.Add(sum(cold_exprs) <= max(0, reefer_air_pool))
+
     model.Minimize(sum(objective_terms))
 
     solver = cp_model.CpSolver()
@@ -404,6 +461,7 @@ def solve_replan(
     assignments: list[dict[str, Any]] = []
     arc_used: dict[str, int] = defaultdict(int)
     hub_used: dict[str, int] = defaultdict(int)
+    veh_used: dict[str, int] = defaultdict(int)
     rerouted = 0
     dropped = 0
     opt_breaches = 0
@@ -443,11 +501,14 @@ def solve_replan(
                     rerouted += 1
                 if route.late_hours > 0:
                     opt_breaches += 1
+                assigned_veh = _pick_vehicle(o.origin, route.mode, o.cold_chain, veh_used, o.units) if veh_list else ""
                 assignments.append({
                     "order_id": o.id,
                     "customer": o.customer,
                     "priority": o.priority,
                     "units": o.units,
+                    "cold_chain": o.cold_chain,
+                    "vehicle_id": assigned_veh,
                     "origin": o.origin,
                     "dest": o.dest,
                     "status": "rerouted" if changed else "unchanged",
@@ -503,3 +564,56 @@ def solve_replan(
 
 def json_dumps(v: Any) -> str:
     return json.dumps(v, separators=(",", ":"))
+
+
+def compute_pareto_frontier(
+    hubs: list[HubData],
+    arcs: list[ArcData],
+    orders: list[OrderData],
+    disruptions: list[DisruptionData],
+    vehicles: list[VehicleData] | None = None,
+    churn_penalty_cents: int = 18000,
+    expedite_cost_multiplier: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Sweep SLA penalty weights across CP-SAT to expose the Cost vs. SLA-Breaches Pareto frontier."""
+    multipliers = [0.2, 0.5, 1.0, 1.5, 2.5, 4.0]
+    raw_points: list[dict[str, Any]] = []
+    for mult in multipliers:
+        res = solve_replan(
+            hubs,
+            arcs,
+            orders,
+            disruptions,
+            SolverWeights(
+                sla_penalty_multiplier=mult,
+                expedite_cost_multiplier=expedite_cost_multiplier,
+                churn_penalty_cents=churn_penalty_cents,
+                allow_expedited_air=True,
+                time_limit_seconds=3.0,
+            ),
+            vehicles=vehicles,
+        )
+        transport_only = sum(a.get("transport_cost_cents", 0) for a in res.assignments if a["status"] != "deferred")
+        sla_only = sum(a.get("sla_penalty_cents", 0) for a in res.assignments if a["status"] != "deferred")
+        raw_points.append({
+            "sla_penalty_multiplier": mult,
+            "solver_status": res.solver_status,
+            "solve_time_ms": res.solve_time_ms,
+            "total_cost_cents": res.optimal_cost_cents,
+            "transport_cost_cents": transport_only,
+            "sla_penalty_cents": sla_only,
+            "sla_breaches": res.sla_breaches_optimal,
+            "orders_rerouted": res.orders_rerouted,
+            "orders_dropped": res.orders_dropped,
+        })
+    # Mark non-dominated points (no other point has <= cost AND <= breaches with strict improvement).
+    for i, pt in enumerate(raw_points):
+        dominated = any(
+            j != i
+            and other["total_cost_cents"] <= pt["total_cost_cents"]
+            and other["sla_breaches"] <= pt["sla_breaches"]
+            and (other["total_cost_cents"] < pt["total_cost_cents"] or other["sla_breaches"] < pt["sla_breaches"])
+            for j, other in enumerate(raw_points)
+        )
+        pt["pareto_optimal"] = not dominated
+    return raw_points

@@ -54,9 +54,23 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expi
 
 
 def init_db() -> None:
+    from sqlalchemy import inspect, text
+
     from app import models  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
+    # Idempotent v1 -> v2 column upgrades on existing SQLite / PostgreSQL databases.
+    insp = inspect(engine)
+    with engine.begin() as conn:
+        if insp.has_table("vehicles"):
+            vcols = {c["name"] for c in insp.get_columns("vehicles")}
+            if "reefer" not in vcols:
+                default_val = "FALSE" if DB_DIALECT == "postgres" else "0"
+                conn.execute(text(f"ALTER TABLE vehicles ADD COLUMN reefer BOOLEAN NOT NULL DEFAULT {default_val}"))
+        if insp.has_table("shipment_orders"):
+            ocols = {c["name"] for c in insp.get_columns("shipment_orders")}
+            if "assigned_vehicle_id" not in ocols:
+                conn.execute(text("ALTER TABLE shipment_orders ADD COLUMN assigned_vehicle_id VARCHAR(16) NOT NULL DEFAULT ''"))
 
 
 def get_db() -> Generator[Session, None, None]:
