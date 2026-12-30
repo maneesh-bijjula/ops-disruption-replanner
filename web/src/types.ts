@@ -162,3 +162,94 @@ export interface AuditItem {
   summary: string;
   created_at: string;
 }
+
+export interface RiskSimulation {
+  plan_id: string;
+  trials: number;
+  volatility: string;
+  seed: number;
+  deterministic_cost_cents: number;
+  deterministic_breaches: number;
+  expected_breaches: number;
+  prob_no_new_breaches_pct: number;
+  mean_cost_cents: number;
+  p50_cost_cents: number;
+  p90_cost_cents: number;
+  p95_cost_cents: number;
+  p99_cost_cents: number;
+  cvar95_cost_cents: number;
+  tail_spread_cents: number;
+  histogram: Array<{ min_cents: number; max_cents: number; count: number; is_tail: boolean }>;
+  top_risk_orders: Array<{
+    order_id: string;
+    customer: string;
+    priority: string;
+    breach_prob_pct: number;
+    expected_late_hours: number;
+    worst_late_hours: number;
+    tail_penalty_risk_cents: number;
+  }>;
+}
+
+export interface DiagnosticsReport {
+  plan_id: string;
+  base_status: string;
+  base_cost_cents: number;
+  base_breaches: number;
+  base_deferred: number;
+  binding_count: number;
+  proposals: Array<{
+    id: string;
+    category: string;
+    action: string;
+    detail: string;
+    new_status: string;
+    cost_saved_cents: number;
+    breaches_avoided: number;
+    deferred_avoided: number;
+    solve_time_ms: number;
+  }>;
+}
+
+export interface WaveReplayReport {
+  wave_count: number;
+  total_cumulative_churn: number;
+  final_cost_cents: number;
+  final_breaches: number;
+  waves: Array<{
+    wave: number;
+    t_label: string;
+    event: string;
+    solver_status: string;
+    solve_time_ms: number;
+    optimal_cost_cents: number;
+    savings_vs_greedy_cents: number;
+    sla_breaches: number;
+    orders_rerouted: number;
+    orders_dropped: number;
+    cumulative_churn: number;
+  }>;
+}
+
+export interface OutboxItem {
+  id: string;
+  plan_id: string;
+  idempotency_key: string;
+  event_type: string;
+  status: 'pending' | 'delivered' | 'dead_letter' | string;
+  attempts: number;
+  last_error: string;
+  signature_sha256: string;
+  next_retry_at: string;
+  created_at: string;
+  delivered_at: string;
+  payload: Record<string, unknown>;
+}
+
+export interface OutboxResponse {
+  items: OutboxItem[];
+  pending_count: number;
+  delivered_count: number;
+  dead_letter_count: number;
+  webhook_configured: boolean;
+}

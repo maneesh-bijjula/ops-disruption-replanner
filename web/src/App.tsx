@@ -8,19 +8,32 @@ import {
   FlaskConical,
   History,
   Inbox,
+  Layers,
   Network,
   RefreshCw,
   RotateCcw,
+  Send,
   ShieldAlert,
+  ShieldCheck,
   Sliders,
   Snowflake,
   XCircle,
 } from 'lucide-react';
 import { apiDownload, apiFetch } from './api';
 import { NetworkMap } from './components/NetworkMap';
-import type { AuditItem, EvalReport, NetworkData, ParetoPoint, PlanItem } from './types';
+import type {
+  AuditItem,
+  DiagnosticsReport,
+  EvalReport,
+  NetworkData,
+  OutboxResponse,
+  ParetoPoint,
+  PlanItem,
+  RiskSimulation,
+  WaveReplayReport,
+} from './types';
 
-type Tab = 'network' | 'inbox' | 'whatif' | 'evals' | 'audit' | 'metrics';
+type Tab = 'network' | 'inbox' | 'whatif' | 'risk' | 'evals' | 'outbox' | 'audit' | 'metrics';
 
 function fmtUSD(cents: number | null | undefined): string {
   if (cents === null || cents === undefined) return '—';
@@ -61,6 +74,11 @@ export default function App() {
   const [audit, setAudit] = useState<AuditItem[]>([]);
   const [evalReport, setEvalReport] = useState<EvalReport | null>(null);
   const [pareto, setPareto] = useState<ParetoPoint[]>([]);
+  const [riskSim, setRiskSim] = useState<RiskSimulation | null>(null);
+  const [riskVol, setRiskVol] = useState<'low' | 'normal' | 'storm'>('normal');
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsReport | null>(null);
+  const [waveReplay, setWaveReplay] = useState<WaveReplayReport | null>(null);
+  const [outbox, setOutbox] = useState<OutboxResponse | null>(null);
   const [promText, setPromText] = useState('');
 
   // Disruption inbox draft
@@ -81,14 +99,16 @@ export default function App() {
   const refreshAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [net, aud, ev] = await Promise.all([
+      const [net, aud, ev, ob] = await Promise.all([
         apiFetch<NetworkData>('/api/network'),
         apiFetch<{ items: AuditItem[] }>('/api/audit'),
         apiFetch<EvalReport>('/api/evals'),
+        apiFetch<OutboxResponse>('/api/outbox'),
       ]);
       setNetwork(net);
       setAudit(aud.items);
       setEvalReport(ev);
+      setOutbox(ob);
       const m = await fetch('/metrics');
       if (m.ok) setPromText(await m.text());
     } catch (err) {
@@ -296,7 +316,9 @@ export default function App() {
             ['network', 'Network & Replan', Network],
             ['inbox', `Disruption Inbox (${network?.disruptions.length ?? 0})`, Inbox],
             ['whatif', 'What-If & Pareto', Sliders],
+            ['risk', 'Risk & Resilience', ShieldCheck],
             ['evals', `Extraction Eval (${evalReport?.total_cases ?? 16})`, FlaskConical],
+            ['outbox', `Dispatch Outbox (${outbox?.items.length ?? 0})`, Send],
             ['audit', `Audit Ledger (${audit.length})`, History],
             ['metrics', 'Metrics & API', Activity],
           ] as const
@@ -631,6 +653,207 @@ export default function App() {
         </div>
       )}
 
+      {/* 3a. Stochastic Risk, Diagnostics & Multi-Wave Replay */}
+      {tab === 'risk' && (
+        <div className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800/80 bg-slate-900/60 p-4">
+            <div>
+              <h2 className="text-sm font-semibold text-white">Monte Carlo Tail Risk (CVaR95) &amp; Counterfactual Diagnostics</h2>
+              <p className="text-xs text-slate-400">
+                Runs 500 seeded log-normal delay shocks across disrupted arcs &amp; hubs, computes solver-backed constraint relaxations, and replays a 3-wave cascade.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {(['low', 'normal', 'storm'] as const).map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => setRiskVol(v)}
+                  className={`cursor-pointer rounded-lg px-2.5 py-1.5 text-[11px] font-medium capitalize transition ${
+                    riskVol === v ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-500/40' : 'bg-slate-800/80 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {v}
+                </button>
+              ))}
+              <button
+                type="button"
+                disabled={busy || !plan}
+                onClick={async () => {
+                  if (!plan) return;
+                  setBusy(true);
+                  try {
+                    const [sim, diag, wave] = await Promise.all([
+                      apiFetch<RiskSimulation>(`/api/plans/${plan.id}/simulate`, {
+                        method: 'POST',
+                        body: JSON.stringify({ trials: 500, volatility: riskVol, seed: 42 }),
+                      }),
+                      apiFetch<DiagnosticsReport>(`/api/plans/${plan.id}/diagnostics`),
+                      apiFetch<WaveReplayReport>('/api/scenarios/replay-wave', { method: 'POST' }),
+                    ]);
+                    setRiskSim(sim);
+                    setDiagnostics(diag);
+                    setWaveReplay(wave);
+                    flash('ok', `Simulated 500 ${riskVol}-volatility trials, ${diag.proposals.length} solver relaxations, and 3 cascade waves.`);
+                    const m = await fetch('/metrics');
+                    if (m.ok) setPromText(await m.text());
+                  } catch (err) {
+                    flash('err', err instanceof Error ? err.message : 'Risk suite failed');
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-cyan-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:opacity-50"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" /> Run Resilience Suite
+              </button>
+            </div>
+          </div>
+
+          {!riskSim ? (
+            <div className="rounded-2xl border border-dashed border-slate-700 bg-slate-950/60 p-10 text-center text-xs text-slate-400">
+              Select shock volatility (<strong className="text-slate-200">low / normal / storm</strong>) and click{' '}
+              <strong className="text-cyan-300">Run Resilience Suite</strong> to compute CVaR95 tail risk, minimal-relaxation shadow prices, and 3-wave rolling-horizon replay.
+            </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
+                <Kpi label="Median Cost (p50)" value={fmtUSD(riskSim.p50_cost_cents)} sub={`${riskSim.trials} trials · ${riskSim.volatility}`} />
+                <Kpi label="Tail Cost (p95)" value={fmtUSD(riskSim.p95_cost_cents)} sub={`p99: ${fmtUSD(riskSim.p99_cost_cents)}`} accent="text-amber-300" />
+                <Kpi label="CVaR95 Expected Tail" value={fmtUSD(riskSim.cvar95_cost_cents)} sub={`spread: +${fmtUSD(riskSim.tail_spread_cents)}`} accent="text-rose-300" />
+                <Kpi label="Expected Breaches" value={riskSim.expected_breaches.toFixed(2)} sub={`det: ${riskSim.deterministic_breaches}`} accent="text-amber-200" />
+                <Kpi label="No-New-Breach Prob" value={`${riskSim.prob_no_new_breaches_pct.toFixed(1)}%`} sub="vs deterministic plan" accent="text-emerald-300" />
+              </div>
+
+              <div className="grid gap-5 lg:grid-cols-12">
+                <div className="rounded-2xl border border-slate-800/80 bg-slate-900/60 p-4 lg:col-span-7">
+                  <div className="mb-2 flex items-center justify-between">
+                    <h3 className="text-xs font-semibold text-white">Simulated Total Cost Distribution ({riskSim.trials} Trials)</h3>
+                    <div className="flex items-center gap-3 text-[10px] text-slate-400">
+                      <span className="inline-flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-cyan-400/80" /> Body</span>
+                      <span className="inline-flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-rose-400/90" /> ≥p95 Tail (CVaR95)</span>
+                    </div>
+                  </div>
+                  <RiskHistogram sim={riskSim} />
+                </div>
+
+                <div className="rounded-2xl border border-slate-800/80 bg-slate-900/60 p-4 lg:col-span-5">
+                  <h3 className="mb-2 text-xs font-semibold text-white">Top Tail-Risk Orders</h3>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-[11px]">
+                      <thead className="border-b border-slate-800 text-slate-400">
+                        <tr>
+                          <th className="py-1.5">Order</th>
+                          <th className="py-1.5">Breach %</th>
+                          <th className="py-1.5">E[Late]</th>
+                          <th className="py-1.5 text-right">Max Risk</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/60 font-mono">
+                        {riskSim.top_risk_orders.map((o) => (
+                          <tr key={o.order_id}>
+                            <td className="py-1.5 text-white">{o.order_id} <span className="font-sans text-[10px] text-slate-400">{o.priority}</span></td>
+                            <td className="py-1.5 text-amber-300">{o.breach_prob_pct.toFixed(1)}%</td>
+                            <td className="py-1.5 text-slate-300">+{o.expected_late_hours.toFixed(1)}h</td>
+                            <td className="py-1.5 text-right text-rose-300">{fmtUSD(o.tail_penalty_risk_cents)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+
+              {diagnostics && (
+                <div className="rounded-2xl border border-slate-800/80 bg-slate-900/60 p-4">
+                  <div className="mb-3 flex items-center justify-between">
+                    <div>
+                      <h3 className="text-xs font-semibold text-white">Solver-Backed Minimal-Relaxation Proposals</h3>
+                      <p className="text-[11px] text-slate-400">Each fix re-solves CP-SAT on one physical constraint to compute exact shadow cost savings &amp; SLA breaches avoided.</p>
+                    </div>
+                    <span className="rounded-full border border-slate-700 bg-slate-950 px-2.5 py-0.5 font-mono text-[10px] text-slate-300">
+                      {diagnostics.binding_count} binding constraints
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-slate-800 text-[11px] text-slate-400">
+                        <tr>
+                          <th className="px-3 py-2">Intervention</th>
+                          <th className="px-3 py-2">Category</th>
+                          <th className="px-3 py-2 text-right">Cost Delta</th>
+                          <th className="px-3 py-2 text-right">Breaches Saved</th>
+                          <th className="px-3 py-2 text-right">Solve ms</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {diagnostics.proposals.map((p) => (
+                          <tr key={p.id}>
+                            <td className="px-3 py-2">
+                              <div className="font-medium text-white">{p.action}</div>
+                              <div className="text-[10px] text-slate-400">{p.detail}</div>
+                            </td>
+                            <td className="px-3 py-2 font-mono text-[10px] text-cyan-300">{p.category}</td>
+                            <td className={`px-3 py-2 text-right font-mono ${p.cost_saved_cents > 0 ? 'text-emerald-300' : 'text-slate-400'}`}>
+                              {p.cost_saved_cents > 0 ? `−${fmtUSD(p.cost_saved_cents)}` : '$0'}
+                            </td>
+                            <td className={`px-3 py-2 text-right font-mono ${p.breaches_avoided > 0 ? 'text-emerald-300' : p.breaches_avoided < 0 ? 'text-amber-300' : 'text-slate-400'}`}>
+                              {p.breaches_avoided > 0 ? `−${p.breaches_avoided}` : p.breaches_avoided < 0 ? `+${Math.abs(p.breaches_avoided)}` : '0'}
+                            </td>
+                            <td className="px-3 py-2 text-right font-mono text-slate-400">{p.solve_time_ms.toFixed(1)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {waveReplay && (
+                <div className="rounded-2xl border border-slate-800/80 bg-slate-900/60 p-4">
+                  <div className="mb-3 flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <Layers className="h-4 w-4 text-cyan-300" />
+                      <h3 className="text-xs font-semibold text-white">3-Wave Rolling-Horizon Disruption Cascade (Non-Destructive)</h3>
+                    </div>
+                    <span className="font-mono text-[11px] text-slate-300">
+                      Cumulative churn: <strong className="text-amber-300">{waveReplay.total_cumulative_churn}</strong> orders
+                    </span>
+                  </div>
+                  <div className="grid gap-3 md:grid-cols-3">
+                    {waveReplay.waves.map((w) => (
+                      <div key={w.wave} className="rounded-xl border border-slate-800 bg-slate-950/80 p-3">
+                        <div className="mb-1 flex items-center justify-between">
+                          <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200">
+                            Wave {w.wave} · {w.t_label}
+                          </span>
+                          <span className="font-mono text-[10px] text-emerald-300">{w.solver_status} · {w.solve_time_ms.toFixed(1)}ms</span>
+                        </div>
+                        <p className="mb-2 text-[11px] text-slate-300">{w.event}</p>
+                        <div className="grid grid-cols-3 gap-2 border-t border-slate-800/80 pt-2 font-mono text-[10px]">
+                          <div>
+                            <div className="text-slate-500">Cost</div>
+                            <div className="text-white">{fmtUSD(w.optimal_cost_cents)}</div>
+                          </div>
+                          <div>
+                            <div className="text-slate-500">Breaches</div>
+                            <div className="text-amber-300">{w.sla_breaches}</div>
+                          </div>
+                          <div>
+                            <div className="text-slate-500">Churn</div>
+                            <div className="text-cyan-300">{w.orders_rerouted} (Σ{w.cumulative_churn})</div>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
       {/* 3b. Adversarial Extraction Eval */}
       {tab === 'evals' && evalReport && (
         <div className="space-y-4">
@@ -666,6 +889,82 @@ export default function App() {
                 ))}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {/* 3c. Transactional Dispatch Outbox */}
+      {tab === 'outbox' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+            <Kpi label="Total Events" value={String(outbox?.items.length ?? 0)} sub="transactional outbox" />
+            <Kpi label="Pending" value={String(outbox?.pending_count ?? 0)} sub="awaiting delivery" accent="text-amber-300" />
+            <Kpi label="Delivered" value={String(outbox?.delivered_count ?? 0)} sub="idempotent ack" accent="text-emerald-300" />
+            <Kpi label="Dead Letter" value={String(outbox?.dead_letter_count ?? 0)} sub={outbox?.webhook_configured ? 'live webhook' : 'simulated TMS sink'} accent={outbox?.dead_letter_count ? 'text-rose-300' : 'text-slate-300'} />
+          </div>
+          <div className="overflow-x-auto rounded-2xl border border-slate-800/80 bg-slate-900/60">
+            {(!outbox || outbox.items.length === 0) ? (
+              <div className="p-8 text-center text-xs text-slate-400">
+                Approve or roll back a draft plan on <strong className="text-cyan-300">Network &amp; Replan</strong> to enqueue a signed transactional dispatch event.
+              </div>
+            ) : (
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-950 text-[11px] text-slate-400">
+                  <tr>
+                    <th className="px-4 py-2.5">Event / Idempotency Key</th>
+                    <th className="px-4 py-2.5">Status</th>
+                    <th className="px-4 py-2.5">Attempts</th>
+                    <th className="px-4 py-2.5">Signature</th>
+                    <th className="px-4 py-2.5 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/80 font-mono text-[11px]">
+                  {outbox.items.map((ev) => (
+                    <tr key={ev.id}>
+                      <td className="px-4 py-2.5">
+                        <div className="text-cyan-300">{ev.event_type}</div>
+                        <div className="text-[10px] text-slate-400">{ev.idempotency_key}</div>
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <span className={`rounded-full px-2 py-0.5 text-[10px] ${
+                          ev.status === 'delivered'
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : ev.status === 'dead_letter'
+                              ? 'bg-rose-500/15 text-rose-300'
+                              : 'bg-amber-500/15 text-amber-300'
+                        }`}>
+                          {ev.status}
+                        </span>
+                      </td>
+                      <td className="px-4 py-2.5 text-slate-300">{ev.attempts}</td>
+                      <td className="max-w-[180px] truncate px-4 py-2.5 text-[10px] text-slate-400" title={ev.signature_sha256}>{ev.signature_sha256}</td>
+                      <td className="px-4 py-2.5 text-right">
+                        <button
+                          type="button"
+                          disabled={busy || ev.status === 'delivered'}
+                          onClick={async () => {
+                            setBusy(true);
+                            try {
+                              const endpoint = ev.status === 'dead_letter' ? 'retry' : 'deliver';
+                              const res = await apiFetch<{ mode: string; event: { status: string } }>(`/api/outbox/${ev.id}/${endpoint}`, { method: 'POST' });
+                              flash('ok', `Outbox ${ev.id}: ${res.event.status} (${res.mode}).`);
+                              await refreshAll();
+                            } catch (err) {
+                              flash('err', err instanceof Error ? err.message : 'Delivery failed');
+                            } finally {
+                              setBusy(false);
+                            }
+                          }}
+                          className="cursor-pointer rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 font-sans text-[10px] font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+                        >
+                          {ev.status === 'delivered' ? 'Acked' : ev.status === 'dead_letter' ? 'Retry' : 'Deliver'}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
           </div>
         </div>
       )}
@@ -848,6 +1147,71 @@ function ParetoChart({ points }: { points: ParetoPoint[] }) {
         </g>
         <text x={(left + right) / 2} y="214" textAnchor="middle" fill="#94a3b8" fontSize="10">SLA Breaches (lower is better → left)</text>
         <text x="16" y="104" textAnchor="middle" fill="#94a3b8" fontSize="10" transform="rotate(-90 16 104)">Total Cost ($)</text>
+      </svg>
+    </div>
+  );
+}
+
+function RiskHistogram({ sim }: { sim: RiskSimulation }) {
+  const maxCount = Math.max(...sim.histogram.map((b) => b.count), 1);
+  const left = 48;
+  const right = 560;
+  const top = 18;
+  const bottom = 176;
+  const barW = (right - left) / sim.histogram.length;
+  const lo = sim.histogram[0]?.min_cents ?? 0;
+  const hi = sim.histogram[sim.histogram.length - 1]?.max_cents ?? 1;
+  const span = Math.max(hi - lo, 1);
+  const xFor = (c: number) => left + ((c - lo) / span) * (right - left);
+
+  return (
+    <div className="rounded-xl border border-slate-800 bg-[#060a12] p-3">
+      <svg viewBox="0 0 580 218" className="h-52 w-full">
+        <line x1={left} y1={bottom} x2={right} y2={bottom} stroke="#334155" strokeWidth="1" />
+        <line x1={left} y1={top} x2={left} y2={bottom} stroke="#334155" strokeWidth="1" />
+        {sim.histogram.map((b, i) => {
+          const h = (b.count / maxCount) * (bottom - top - 16);
+          const x = left + i * barW + 2;
+          const w = Math.max(6, barW - 4);
+          return (
+            <rect
+              key={i}
+              x={x}
+              y={bottom - h}
+              width={w}
+              height={Math.max(1, h)}
+              rx="3"
+              fill={b.is_tail ? '#fb7185' : '#22d3ee'}
+              fillOpacity={b.is_tail ? 0.85 : 0.7}
+            />
+          );
+        })}
+        {[
+          { label: 'p50', val: sim.p50_cost_cents, color: '#e2e8f0', dy: 12 },
+          { label: 'p95', val: sim.p95_cost_cents, color: '#fbbf24', dy: 24 },
+          { label: 'CVaR95', val: sim.cvar95_cost_cents, color: '#fb7185', dy: 12 },
+        ].map((m) => {
+          const mx = Math.max(left + 4, Math.min(right - 4, xFor(m.val)));
+          return (
+            <g key={m.label}>
+              <line x1={mx} y1={top + 4} x2={mx} y2={bottom} stroke={m.color} strokeWidth="1.4" strokeDasharray="3 3" />
+              <text x={mx} y={top + m.dy} textAnchor={mx > right - 50 ? 'end' : 'start'} dx={mx > right - 50 ? -4 : 4} fill={m.color} fontSize="9" fontFamily="monospace">
+                {m.label}
+              </text>
+            </g>
+          );
+        })}
+        <text x={left} y={bottom + 14} textAnchor="start" fill="#64748b" fontSize="9" fontFamily="monospace">
+          ${Math.round(lo / 100000)}k
+        </text>
+        <text x={(left + right) / 2} y={bottom + 14} textAnchor="middle" fill="#64748b" fontSize="9" fontFamily="monospace">
+          ${Math.round((lo + span / 2) / 100000)}k
+        </text>
+        <text x={right} y={bottom + 14} textAnchor="end" fill="#64748b" fontSize="9" fontFamily="monospace">
+          ${Math.round(hi / 100000)}k
+        </text>
+        <text x={(left + right) / 2} y="208" textAnchor="middle" fill="#94a3b8" fontSize="10">Simulated Total Cost ($)</text>
+        <text x="16" y="96" textAnchor="middle" fill="#94a3b8" fontSize="10" transform="rotate(-90 16 96)">Trials</text>
       </svg>
     </div>
   );

@@ -38,6 +38,8 @@ class Settings:
     llm_model: str = field(default_factory=lambda: os.getenv("LLM_MODEL", "gpt-4o-mini").strip())
     admin_api_key: str = field(default_factory=lambda: os.getenv("ADMIN_API_KEY", "").strip())
     allowed_origins: list[str] = field(default_factory=lambda: _csv(os.getenv("ALLOWED_ORIGINS", "")))
+    dispatch_webhook_url: str = field(default_factory=lambda: os.getenv("DISPATCH_WEBHOOK_URL", "").strip())
+    webhook_signing_secret: str = field(default_factory=lambda: os.getenv("WEBHOOK_SIGNING_SECRET", "").strip())
 
 
 settings = Settings()
