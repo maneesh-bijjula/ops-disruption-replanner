@@ -27,3 +27,15 @@
 ## ADR-007: Fleet Vehicle Outages & Cold-Chain Reefer Compatibility
 - **Decision:** Track `Vehicle.reefer` and `ShipmentOrder.assigned_vehicle_id`, enforce cold-chain/reefer pool capacity constraints inside CP-SAT, disable vehicles targeted by `CARRIER_OUTAGE` alerts, and persist/restore `assigned_vehicle_id` across approval and rollback snapshots (with idempotent `ALTER TABLE` upgrades in `init_db()`).
 - **Why:** Route capacity alone can assign perishable pharma/food cargo to dry vans or keep routing shipments onto an out-of-service refrigerated truck. Coupling fleet availability and reefer eligibility directly into the solver keeps generated plans physically executable, and deterministic vehicle assignment keeps rollback diffs auditable.
+
+## ADR-008: Monte Carlo CVaR95 Robustness Over Expected-Value Routing Alone
+- **Decision:** Run `N` seeded right-skewed log-normal delay simulations (`POST /api/plans/{plan_id}/simulate`, configurable `low`/`normal`/`storm` volatility) against saved plan assignments to compute `p50`, `p95`, `p99`, **`CVaR95`** (expected tail cost over the worst 5% scenarios), on-time probability, and per-order breach exposure.
+- **Why:** Freight disruptions exhibit fat-tailed right skew — mean transit estimates hide severe compounding SLA penalties. Reporting `CVaR95` alongside deterministic CP-SAT optimal cost lets planners distinguish brittle plans from resilient ones with identical average cost.
+
+## ADR-009: Solver-Backed Minimal-Relaxation Diagnostics Over LLM Explanations
+- **Decision:** Expose `GET /api/plans/{plan_id}/diagnostics`, which perturbs one concrete resource constraint at a time (binding arc spot capacity, congested hub relief, emergency corridor bypass, air-lane unlock, backup vehicle restoration) and re-solves CP-SAT to measure exact dollar delta and SLA breaches avoided.
+- **Why:** Asking an LLM "why is this late?" produces plausible guesses with no quantitative guarantee. Re-solving the exact MILP yields auditable shadow values tied directly to actionable dispatch interventions.
+
+## ADR-010: Transactional Dispatch Outbox with Idempotency Keys & HMAC Signing
+- **Decision:** Enqueue `DispatchOutbox` rows inside the exact same database transaction as `approve_plan` and `rollback_plan`, keyed by unique `idempotency_key` (`{plan_id}:{event_type}`), signed with `HMAC-SHA256` (when `WEBHOOK_SIGNING_SECRET` is configured), with exponential backoff (`next_retry_at`) and dead-letter transition after 3 failed delivery attempts.
+- **Why:** Separating DB commit from downstream TMS/ERP webhook delivery risks lost dispatches on crashes or duplicate reroutes on retries. The transactional outbox guarantees at-least-once durable emission paired with idempotent consumer acknowledgement.

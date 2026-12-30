@@ -11,7 +11,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models import DisruptionEvent, OptimizationPlan
+from app.models import DispatchOutbox, DisruptionEvent, OptimizationPlan
 
 _HTTP_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
 _SOLVE_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
@@ -37,6 +37,11 @@ class MetricsRegistry:
         self._solve_buckets = dict.fromkeys(_SOLVE_BUCKETS, 0)
         self._solve_sum = 0.0
         self._solve_count = 0
+        self._mc_simulations = 0
+
+    def observe_mc_simulation(self) -> None:
+        with self._lock:
+            self._mc_simulations += 1
 
     def observe_http(self, method: str, path: str, status: int, duration_s: float) -> None:
         norm = "/assets/*" if path.startswith("/assets/") else _ID_RE.sub("/:id", path)
@@ -87,8 +92,13 @@ class MetricsRegistry:
 
         active_dis = db.execute(select(func.count(DisruptionEvent.id)).where(DisruptionEvent.active.is_(True), DisruptionEvent.prompt_injection_flagged.is_(False))).scalar_one()
         flagged = db.execute(select(func.count(DisruptionEvent.id)).where(DisruptionEvent.prompt_injection_flagged.is_(True))).scalar_one()
+        outbox_pending = db.execute(select(func.count(DispatchOutbox.id)).where(DispatchOutbox.status == "pending")).scalar_one()
+        outbox_delivered = db.execute(select(func.count(DispatchOutbox.id)).where(DispatchOutbox.status == "delivered")).scalar_one()
         latest = db.execute(select(OptimizationPlan).order_by(OptimizationPlan.created_at.desc()).limit(1)).scalar_one_or_none()
         saved_usd = (latest.savings_vs_baseline_cents / 100.0) if latest else 0.0
+
+        with self._lock:
+            mc_sims = self._mc_simulations
 
         lines.append("# HELP replanner_active_disruptions Currently active operational disruptions.")
         lines.append("# TYPE replanner_active_disruptions gauge")
@@ -96,6 +106,15 @@ class MetricsRegistry:
         lines.append("# HELP replanner_injections_quarantined Prompt-injection disruption alerts quarantined.")
         lines.append("# TYPE replanner_injections_quarantined gauge")
         lines.append(f"replanner_injections_quarantined {flagged}")
+        lines.append("# HELP replanner_outbox_pending Pending transactional dispatch outbox events.")
+        lines.append("# TYPE replanner_outbox_pending gauge")
+        lines.append(f"replanner_outbox_pending {outbox_pending}")
+        lines.append("# HELP replanner_outbox_delivered Delivered transactional dispatch outbox events.")
+        lines.append("# TYPE replanner_outbox_delivered gauge")
+        lines.append(f"replanner_outbox_delivered {outbox_delivered}")
+        lines.append("# HELP replanner_mc_simulations_total Total Monte Carlo CVaR robustness simulations executed.")
+        lines.append("# TYPE replanner_mc_simulations_total counter")
+        lines.append(f"replanner_mc_simulations_total {mc_sims}")
         lines.append("# HELP replanner_latest_plan_savings_usd Dollars saved vs do-nothing baseline on latest plan.")
         lines.append("# TYPE replanner_latest_plan_savings_usd gauge")
         lines.append(f"replanner_latest_plan_savings_usd {saved_usd:.2f}")

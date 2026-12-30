@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import hmac
 import io
 import json
@@ -8,9 +9,11 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
@@ -21,9 +24,11 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db import DB_DIALECT, SessionLocal, get_db, init_db
+from app.diagnostics import compute_relaxation_diagnostics, replay_rolling_horizon_waves
 from app.evals import run_extraction_eval
 from app.models import (
     AuditLog,
+    DispatchOutbox,
     DisruptionEvent,
     Hub,
     OptimizationPlan,
@@ -32,6 +37,7 @@ from app.models import (
     Vehicle,
     utc_now_iso,
 )
+from app.monte_carlo import run_monte_carlo
 from app.observability import MetricsRegistry, elapsed_s, log_access
 from app.parser import parse_disruption_text
 from app.seed import new_id, seed_if_empty
@@ -199,8 +205,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="Ops Disruption Replanner API",
-    version="2.0.0",
-    description="Google OR-Tools CP-SAT supply-chain disruption replanning, fleet/reefer constraints, Pareto frontier sweeps, citation-grounded alert parsing, adversarial evals, and HITL approval control plane.",
+    version="3.0.0",
+    description="Google OR-Tools CP-SAT supply-chain disruption replanning, Monte Carlo CVaR95 robustness simulation, solver-backed relaxation diagnostics, rolling-horizon wave replay, Pareto frontier sweeps, adversarial evals, and transactional dispatch outbox.",
     lifespan=lifespan,
 )
 
@@ -249,7 +255,7 @@ def healthz(db: Session = Depends(get_db)) -> dict[str, Any]:
     db.execute(text("SELECT 1"))
     return {
         "status": "ok",
-        "version": "2.0.0",
+        "version": "3.0.0",
         "db_dialect": DB_DIALECT,
         "solver": "ortools-cp-sat",
         "parser_mode": "openai-compatible-llm" if settings.llm_base_url else "deterministic-grounded",
@@ -498,6 +504,30 @@ def approve_plan(
 
     plan.status = "approved"
     plan.approved_by = actor
+    _enqueue_outbox(
+        db,
+        plan_id=plan.id,
+        event_type="dispatch.plan_approved",
+        payload={
+            "plan_id": plan.id,
+            "actor": actor,
+            "solver_status": plan.solver_status,
+            "orders_rerouted": plan.orders_rerouted,
+            "savings_vs_baseline_cents": plan.savings_vs_baseline_cents,
+            "assignments": [
+                {
+                    "order_id": a["order_id"],
+                    "status": a["status"],
+                    "hubs": a["hubs"],
+                    "mode": a["mode"],
+                    "vehicle_id": a.get("vehicle_id", ""),
+                    "eta_hours": a["eta_hours"],
+                }
+                for a in assignments
+                if a.get("changed") or a.get("status") == "deferred"
+            ],
+        },
+    )
     db.add(AuditLog(
         id=new_id("aud"),
         event_type="plan_approved",
@@ -536,6 +566,16 @@ def rollback_plan(
         o.assigned_vehicle_id = s.get("vehicle_id", "")
 
     plan.status = "rolled_back"
+    _enqueue_outbox(
+        db,
+        plan_id=plan.id,
+        event_type="dispatch.plan_rolled_back",
+        payload={
+            "plan_id": plan.id,
+            "actor": actor,
+            "restored_orders": len(snap),
+        },
+    )
     db.add(AuditLog(
         id=new_id("aud"),
         event_type="plan_rolled_back",
@@ -546,6 +586,208 @@ def rollback_plan(
     ))
     db.commit()
     return _serialize_plan(plan)
+
+
+class SimulateRiskBody(BaseModel):
+    trials: int = Field(default=500, ge=100, le=2000)
+    volatility: str = Field(default="normal")
+    seed: int = Field(default=42, ge=0, le=999999)
+
+
+def _sign_payload(payload_str: str) -> str:
+    raw = payload_str.encode("utf-8")
+    if settings.webhook_signing_secret:
+        digest = hmac.new(settings.webhook_signing_secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+        return f"hmac-sha256={digest}"
+    digest = hashlib.sha256(raw).hexdigest()
+    return f"sha256={digest}"
+
+
+def _enqueue_outbox(db: Session, plan_id: str, event_type: str, payload: dict[str, Any]) -> DispatchOutbox:
+    idem_key = f"{plan_id}:{event_type}"
+    existing = db.execute(select(DispatchOutbox).where(DispatchOutbox.idempotency_key == idem_key)).scalar_one_or_none()
+    if existing is not None:
+        return existing
+    payload_str = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    rec = DispatchOutbox(
+        id=new_id("obx"),
+        plan_id=plan_id,
+        idempotency_key=idem_key,
+        event_type=event_type,
+        payload_json=payload_str,
+        status="pending",
+        attempts=0,
+        signature_sha256=_sign_payload(payload_str),
+        created_at=utc_now_iso(),
+    )
+    db.add(rec)
+    return rec
+
+
+def _serialize_outbox(r: DispatchOutbox) -> dict[str, Any]:
+    return {
+        "id": r.id,
+        "plan_id": r.plan_id,
+        "idempotency_key": r.idempotency_key,
+        "event_type": r.event_type,
+        "status": r.status,
+        "attempts": r.attempts,
+        "last_error": r.last_error,
+        "signature_sha256": r.signature_sha256,
+        "next_retry_at": r.next_retry_at,
+        "created_at": r.created_at,
+        "delivered_at": r.delivered_at,
+        "payload": json.loads(r.payload_json or "{}"),
+    }
+
+
+def _attempt_outbox_delivery(db: Session, rec: DispatchOutbox, actor: str) -> dict[str, Any]:
+    if rec.status == "delivered":
+        return {"event": _serialize_outbox(rec), "already_delivered": True, "mode": "idempotent-noop"}
+
+    rec.attempts += 1
+    mode = "simulated-tms"
+    if settings.dispatch_webhook_url:
+        mode = "webhook"
+        try:
+            resp = httpx.post(
+                settings.dispatch_webhook_url,
+                content=rec.payload_json.encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Idempotency-Key": rec.idempotency_key,
+                    "X-Signature-SHA256": rec.signature_sha256,
+                    "X-Event-Type": rec.event_type,
+                },
+                timeout=5.0,
+            )
+            if resp.status_code >= 300:
+                raise RuntimeError(f"webhook returned HTTP {resp.status_code}")
+        except Exception as exc:
+            rec.last_error = str(exc)[:300]
+            backoff_s = min(300, 15 * (2 ** (rec.attempts - 1)))
+            rec.next_retry_at = (datetime.now(UTC) + timedelta(seconds=backoff_s)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            rec.status = "dead_letter" if rec.attempts >= 3 else "pending"
+            db.add(AuditLog(
+                id=new_id("aud"),
+                event_type="outbox_delivery_failed",
+                actor=actor,
+                entity_id=rec.id,
+                summary=f"Outbox {rec.id} attempt {rec.attempts} failed: {rec.last_error}",
+                created_at=utc_now_iso(),
+            ))
+            db.commit()
+            return {"event": _serialize_outbox(rec), "already_delivered": False, "mode": mode}
+
+    rec.status = "delivered"
+    rec.last_error = ""
+    rec.next_retry_at = ""
+    rec.delivered_at = utc_now_iso()
+    db.add(AuditLog(
+        id=new_id("aud"),
+        event_type="outbox_delivered",
+        actor=actor,
+        entity_id=rec.id,
+        summary=f"Delivered {rec.event_type} ({rec.idempotency_key}) via {mode} on attempt {rec.attempts}.",
+        created_at=utc_now_iso(),
+    ))
+    db.commit()
+    return {"event": _serialize_outbox(rec), "already_delivered": False, "mode": mode}
+
+
+@app.post("/api/plans/{plan_id}/simulate")
+def simulate_plan_risk(
+    plan_id: str,
+    body: SimulateRiskBody,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    plan = db.get(OptimizationPlan, plan_id)
+    if plan is None:
+        raise HTTPException(status_code=404, detail="plan not found")
+    hubs, arcs, orders, disruptions, vehicles = _load_solver_inputs(db)
+    hub_map, arc_map = apply_disruptions(hubs, arcs, disruptions, vehicles=vehicles)
+    weights = json.loads(plan.weights_json or "{}")
+    assignments = json.loads(plan.assignments_json or "[]")
+    result = run_monte_carlo(
+        assignments=assignments,
+        orders=orders,
+        hub_map=hub_map,
+        arc_map=arc_map,
+        sla_penalty_multiplier=float(weights.get("sla_penalty_multiplier", 1.0)),
+        trials=body.trials,
+        volatility=body.volatility,
+        seed=body.seed,
+    )
+    metrics_reg.observe_mc_simulation()
+    result["plan_id"] = plan.id
+    result["deterministic_cost_cents"] = plan.optimal_cost_cents
+    return result
+
+
+@app.get("/api/plans/{plan_id}/diagnostics")
+def plan_diagnostics(plan_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
+    plan = db.get(OptimizationPlan, plan_id)
+    if plan is None:
+        raise HTTPException(status_code=404, detail="plan not found")
+    hubs, arcs, orders, disruptions, vehicles = _load_solver_inputs(db)
+    w_raw = json.loads(plan.weights_json or "{}")
+    weights = SolverWeights(
+        sla_penalty_multiplier=float(w_raw.get("sla_penalty_multiplier", 1.0)),
+        expedite_cost_multiplier=float(w_raw.get("expedite_cost_multiplier", 1.0)),
+        churn_penalty_cents=int(w_raw.get("churn_penalty_cents", 18000)),
+        allow_expedited_air=bool(w_raw.get("allow_expedited_air", True)),
+        time_limit_seconds=3.0,
+    )
+    diag = compute_relaxation_diagnostics(hubs, arcs, orders, disruptions, vehicles, weights=weights)
+    diag["plan_id"] = plan.id
+    return diag
+
+
+@app.post("/api/scenarios/replay-wave")
+def replay_wave_scenario(db: Session = Depends(get_db)) -> dict[str, Any]:
+    hubs, arcs, orders, _disruptions, vehicles = _load_solver_inputs(db)
+    return replay_rolling_horizon_waves(hubs, arcs, orders, vehicles)
+
+
+@app.get("/api/outbox")
+def list_outbox(db: Session = Depends(get_db)) -> dict[str, Any]:
+    rows = db.execute(select(DispatchOutbox).order_by(DispatchOutbox.created_at.desc()).limit(100)).scalars().all()
+    items = [_serialize_outbox(r) for r in rows]
+    return {
+        "items": items,
+        "pending_count": sum(1 for i in items if i["status"] == "pending"),
+        "delivered_count": sum(1 for i in items if i["status"] == "delivered"),
+        "dead_letter_count": sum(1 for i in items if i["status"] == "dead_letter"),
+        "webhook_configured": bool(settings.dispatch_webhook_url),
+    }
+
+
+@app.post("/api/outbox/{event_id}/deliver", dependencies=[Depends(_require_admin)])
+def deliver_outbox(
+    event_id: str,
+    x_actor_name: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    rec = db.get(DispatchOutbox, event_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="outbox event not found")
+    return _attempt_outbox_delivery(db, rec, _actor(x_actor_name))
+
+
+@app.post("/api/outbox/{event_id}/retry", dependencies=[Depends(_require_admin)])
+def retry_outbox(
+    event_id: str,
+    x_actor_name: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    rec = db.get(DispatchOutbox, event_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="outbox event not found")
+    if rec.status == "delivered":
+        return {"event": _serialize_outbox(rec), "already_delivered": True, "mode": "idempotent-noop"}
+    rec.status = "pending"
+    rec.next_retry_at = ""
+    return _attempt_outbox_delivery(db, rec, _actor(x_actor_name))
 
 
 @app.post("/api/plans/pareto")

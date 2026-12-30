@@ -77,12 +77,16 @@ def main() -> None:
             else:
                 raise RuntimeError("uvicorn did not become healthy")
 
+            plan_id = httpx.get(f"{base_url}/api/network", timeout=5.0).json()["latest_plan"]["id"]
             cases = [
                 ("GET", "/healthz", None, 240, 12),
                 ("GET", "/api/network", None, 240, 12),
                 ("GET", "/api/evals", None, 240, 12),
+                ("GET", "/api/outbox", None, 240, 12),
                 ("POST", "/api/plans/solve", {"sla_penalty_multiplier": 1.0, "expedite_cost_multiplier": 1.0, "churn_penalty_cents": 18000, "allow_expedited_air": True}, 48, 4),
                 ("POST", "/api/plans/pareto", {"sla_penalty_multiplier": 1.0, "expedite_cost_multiplier": 1.0, "churn_penalty_cents": 18000, "allow_expedited_air": True}, 24, 4),
+                ("POST", f"/api/plans/{plan_id}/simulate", {"trials": 500, "volatility": "normal", "seed": 42}, 48, 4),
+                ("GET", f"/api/plans/{plan_id}/diagnostics", None, 24, 4),
                 ("GET", "/metrics", None, 240, 12),
             ]
             print("| Endpoint | Concurrency | RPS | p50 (ms) | p95 (ms) | p99 (ms) | Errors |")

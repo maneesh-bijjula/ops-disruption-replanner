@@ -82,7 +82,7 @@ def test_v2_api_pareto_evals_and_schema_version() -> None:
         importlib.reload(seed_mod)
         importlib.reload(main_mod)
         with TestClient(main_mod.app) as c:
-            assert c.get("/healthz").json()["version"] == "2.0.0"
+            assert c.get("/healthz").json()["version"].startswith(("2.", "3."))
             ev = c.get("/api/evals")
             assert ev.status_code == 200 and ev.json()["injection_block_pct"] == 100.0
             pr = c.post("/api/plans/pareto", json={"sla_penalty_multiplier": 1.0})

@@ -128,3 +128,20 @@ class AuditLog(Base):
     entity_id: Mapped[str] = mapped_column(String(32), nullable=False, default="")
     summary: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[str] = mapped_column(String(32), nullable=False, default=utc_now_iso)
+
+
+class DispatchOutbox(Base):
+    __tablename__ = "dispatch_outbox"
+
+    id: Mapped[str] = mapped_column(String(24), primary_key=True)
+    plan_id: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(80), nullable=False, unique=True)
+    event_type: Mapped[str] = mapped_column(String(40), nullable=False)  # dispatch.plan_approved | dispatch.plan_rolled_back
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")  # pending | delivered | dead_letter
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    signature_sha256: Mapped[str] = mapped_column(String(80), nullable=False, default="")
+    next_retry_at: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False, default=utc_now_iso)
+    delivered_at: Mapped[str] = mapped_column(String(32), nullable=False, default="")
