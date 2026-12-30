@@ -143,27 +143,40 @@ def parse_disruption_text(text: str, known_arc_ids: set[str], known_vehicle_ids:
         cap_pct = max(0, min(100, 100 - int(drop_match.group(1))))
         citations.append({"field": "capacity_pct_remaining", "quote": drop_match.group(0)})
 
-    # Classify disruption kind
+    # Classify disruption kind (check carrier/vehicle outage BEFORE road closure so
+    # "Carrier outage on V-05 affecting DEN->ORD" stays CARRIER_OUTAGE, not ROAD_CLOSURE).
     kind = "HUB_CONGESTION"
-    if any(k in lower for k in ("closed", "closure", "shutdown", "outage", "impassable", "washed out", "blocked")):
+    is_carrier_term = any(k in lower for k in ("truck", "carrier", "reefer", "refrigeration", "breakdown", "maintenance", "driver", "fleet"))
+    is_port_term = any(k in lower for k in ("port", "strike", "customs", "berth", "drayage"))
+    is_closure_term = any(k in lower for k in ("closed", "closure", "shutdown", "impassable", "washed out", "washout", "blocked"))
+
+    if is_carrier_term or (affected_vehicle_id and "outage" in lower):
+        kind = "CARRIER_OUTAGE"
+        if delay_hours == 0:
+            delay_hours = 12
+        if cap_pct == 100:
+            cap_pct = 50
+    elif is_closure_term or ("outage" in lower and affected_arc_id and not is_port_term):
         if affected_arc_id:
             kind = "ROAD_CLOSURE"
             cap_pct = 0
         elif affected_vehicle_id:
             kind = "CARRIER_OUTAGE"
+            if cap_pct == 100:
+                cap_pct = 50
         else:
             kind = "PORT_DELAY"
             if delay_hours == 0:
                 delay_hours = 16
             cap_pct = min(cap_pct, 45)
-    elif any(k in lower for k in ("port", "strike", "customs", "berth", "drayage")):
+    elif is_port_term:
         kind = "PORT_DELAY"
         if delay_hours == 0:
             delay_hours = 14
-    elif any(k in lower for k in ("truck", "carrier", "reefer", "breakdown", "maintenance", "driver")):
-        kind = "CARRIER_OUTAGE"
+    elif "congestion" in lower or "backlog" in lower:
+        kind = "HUB_CONGESTION"
         if delay_hours == 0:
-            delay_hours = 12
+            delay_hours = 8
     elif cap_pct < 100:
         kind = "CAPACITY_DROP"
     elif delay_hours == 0:

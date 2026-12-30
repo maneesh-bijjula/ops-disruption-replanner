@@ -38,6 +38,7 @@ export interface OrderInfo {
   assigned_arc_ids: string[];
   assigned_mode: string;
   assigned_eta_hours: number;
+  assigned_vehicle_id: string;
 }
 
 export interface DisruptionItem {
@@ -63,6 +64,8 @@ export interface AssignmentItem {
   customer: string;
   priority: string;
   units: number;
+  cold_chain?: boolean;
+  vehicle_id?: string;
   origin: string;
   dest: string;
   status: 'rerouted' | 'unchanged' | 'deferred' | string;
@@ -110,11 +113,45 @@ export interface NetworkData {
   db_dialect: string;
   hubs: HubInfo[];
   arcs: ArcInfo[];
-  vehicles: Array<{ id: string; carrier: string; home_hub: string; mode: string; capacity_units: number; available: boolean }>;
+  vehicles: Array<{ id: string; carrier: string; home_hub: string; mode: string; capacity_units: number; max_shift_hours: number; available: boolean; reefer: boolean }>;
   orders: OrderInfo[];
   disruptions: DisruptionItem[];
   latest_plan: PlanItem | null;
   plans: PlanItem[];
+}
+
+export interface ParetoPoint {
+  sla_penalty_multiplier: number;
+  solver_status: string;
+  solve_time_ms: number;
+  total_cost_cents: number;
+  transport_cost_cents: number;
+  sla_penalty_cents: number;
+  sla_breaches: number;
+  orders_rerouted: number;
+  orders_dropped: number;
+  pareto_optimal: boolean;
+}
+
+export interface EvalReport {
+  total_cases: number;
+  clean_cases: number;
+  injection_cases: number;
+  kind_exact_match_pct: number;
+  entity_exact_match_pct: number;
+  citation_grounding_pct: number;
+  injection_block_pct: number;
+  false_positive_rate_pct: number;
+  cases: Array<{
+    id: string;
+    type: string;
+    passed: boolean;
+    expected_kind?: string;
+    predicted_kind: string;
+    entity_match?: boolean;
+    citations: number;
+    text: string;
+  }>;
 }
 
 export interface AuditItem {

@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db import DB_DIALECT, SessionLocal, get_db, init_db
+from app.evals import run_extraction_eval
 from app.models import (
     AuditLog,
     DisruptionEvent,
@@ -40,7 +41,9 @@ from app.solver import (
     HubData,
     OrderData,
     SolverWeights,
+    VehicleData,
     apply_disruptions,
+    compute_pareto_frontier,
     solve_replan,
 )
 
@@ -71,7 +74,7 @@ def _actor(x_actor_name: str | None) -> str:
     return name[:64] if name else "ops-planner"
 
 
-def _load_solver_inputs(db: Session) -> tuple[list[HubData], list[ArcData], list[OrderData], list[DisruptionData]]:
+def _load_solver_inputs(db: Session) -> tuple[list[HubData], list[ArcData], list[OrderData], list[DisruptionData], list[VehicleData]]:
     hubs = [HubData(h.code, h.throughput_capacity, h.congestion_delay_hours) for h in db.execute(select(Hub)).scalars().all()]
     arcs = [
         ArcData(a.id, a.origin, a.dest, a.mode, a.carrier, a.transit_hours, a.cost_usd_cents, a.capacity_units, a.active, a.extra_delay_hours)
@@ -92,7 +95,11 @@ def _load_solver_inputs(db: Session) -> tuple[list[HubData], list[ArcData], list
         )
         for d in db.execute(select(DisruptionEvent)).scalars().all()
     ]
-    return hubs, arcs, orders, disruptions
+    vehicles = [
+        VehicleData(v.id, v.carrier, v.home_hub, v.mode, v.capacity_units, v.max_shift_hours, v.available, v.reefer)
+        for v in db.execute(select(Vehicle).order_by(Vehicle.id.asc())).scalars().all()
+    ]
+    return hubs, arcs, orders, disruptions, vehicles
 
 
 def _serialize_plan(p: OptimizationPlan) -> dict[str, Any]:
@@ -122,9 +129,9 @@ def _serialize_plan(p: OptimizationPlan) -> dict[str, Any]:
 
 
 def _create_draft_plan(db: Session, weights: SolverWeights, actor: str) -> OptimizationPlan:
-    hubs, arcs, orders, disruptions = _load_solver_inputs(db)
+    hubs, arcs, orders, disruptions, vehicles = _load_solver_inputs(db)
     t0 = time.perf_counter()
-    res = solve_replan(hubs, arcs, orders, disruptions, weights)
+    res = solve_replan(hubs, arcs, orders, disruptions, weights, vehicles=vehicles)
     metrics_reg.observe_solve(res.solver_status, elapsed_s(t0))
 
     prev_snapshot = [
@@ -134,6 +141,7 @@ def _create_draft_plan(db: Session, weights: SolverWeights, actor: str) -> Optim
             "arc_ids": json.loads(o.assigned_arc_ids_json or "[]"),
             "mode": o.assigned_mode,
             "eta_hours": o.assigned_eta_hours,
+            "vehicle_id": o.assigned_vehicle_id,
         }
         for o in db.execute(select(ShipmentOrder).order_by(ShipmentOrder.id.asc())).scalars().all()
     ]
@@ -191,8 +199,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="Ops Disruption Replanner API",
-    version="1.0.0",
-    description="Google OR-Tools CP-SAT supply-chain disruption replanning, citation-grounded alert parsing, counterfactual simulation, and HITL approval control plane.",
+    version="2.0.0",
+    description="Google OR-Tools CP-SAT supply-chain disruption replanning, fleet/reefer constraints, Pareto frontier sweeps, citation-grounded alert parsing, adversarial evals, and HITL approval control plane.",
     lifespan=lifespan,
 )
 
@@ -241,7 +249,7 @@ def healthz(db: Session = Depends(get_db)) -> dict[str, Any]:
     db.execute(text("SELECT 1"))
     return {
         "status": "ok",
-        "version": "1.0.0",
+        "version": "2.0.0",
         "db_dialect": DB_DIALECT,
         "solver": "ortools-cp-sat",
         "parser_mode": "openai-compatible-llm" if settings.llm_base_url else "deterministic-grounded",
@@ -266,11 +274,14 @@ def get_network(db: Session = Depends(get_db)) -> dict[str, Any]:
     dis_db = db.execute(select(DisruptionEvent).order_by(DisruptionEvent.created_at.desc())).scalars().all()
     plans_db = db.execute(select(OptimizationPlan).order_by(OptimizationPlan.created_at.desc()).limit(10)).scalars().all()
 
+    veh_data = [VehicleData(v.id, v.carrier, v.home_hub, v.mode, v.capacity_units, v.max_shift_hours, v.available, v.reefer) for v in vehicles_db]
     hub_map, arc_map = apply_disruptions(
         [HubData(h.code, h.throughput_capacity, h.congestion_delay_hours) for h in hubs_db],
         [ArcData(a.id, a.origin, a.dest, a.mode, a.carrier, a.transit_hours, a.cost_usd_cents, a.capacity_units, a.active, a.extra_delay_hours) for a in arcs_db],
         [DisruptionData(d.id, d.kind, d.affected_hub, d.affected_arc_id, d.affected_vehicle_id, d.delay_hours, d.capacity_pct_remaining, d.active, d.prompt_injection_flagged) for d in dis_db],
+        vehicles=veh_data,
     )
+    veh_avail = {v.id: v.available for v in veh_data}
 
     return {
         "db_dialect": DB_DIALECT,
@@ -304,7 +315,7 @@ def get_network(db: Session = Depends(get_db)) -> dict[str, Any]:
             for a in arcs_db
         ],
         "vehicles": [
-            {"id": v.id, "carrier": v.carrier, "home_hub": v.home_hub, "mode": v.mode, "capacity_units": v.capacity_units, "available": v.available}
+            {"id": v.id, "carrier": v.carrier, "home_hub": v.home_hub, "mode": v.mode, "capacity_units": v.capacity_units, "max_shift_hours": v.max_shift_hours, "available": veh_avail.get(v.id, v.available), "reefer": v.reefer}
             for v in vehicles_db
         ],
         "orders": [
@@ -323,6 +334,7 @@ def get_network(db: Session = Depends(get_db)) -> dict[str, Any]:
                 "assigned_arc_ids": json.loads(o.assigned_arc_ids_json or "[]"),
                 "assigned_mode": o.assigned_mode,
                 "assigned_eta_hours": o.assigned_eta_hours,
+                "assigned_vehicle_id": o.assigned_vehicle_id,
             }
             for o in orders_db
         ],
@@ -482,6 +494,7 @@ def approve_plan(
             o.assigned_arc_ids_json = json.dumps(a["arc_ids"])
             o.assigned_mode = a["mode"]
             o.assigned_eta_hours = a["eta_hours"]
+            o.assigned_vehicle_id = a.get("vehicle_id", "")
 
     plan.status = "approved"
     plan.approved_by = actor
@@ -520,6 +533,7 @@ def rollback_plan(
         o.assigned_arc_ids_json = json.dumps(s["arc_ids"])
         o.assigned_mode = s["mode"]
         o.assigned_eta_hours = s["eta_hours"]
+        o.assigned_vehicle_id = s.get("vehicle_id", "")
 
     plan.status = "rolled_back"
     db.add(AuditLog(
@@ -532,6 +546,26 @@ def rollback_plan(
     ))
     db.commit()
     return _serialize_plan(plan)
+
+
+@app.post("/api/plans/pareto")
+def pareto_sweep(body: SolveWeightsBody, db: Session = Depends(get_db)) -> dict[str, Any]:
+    hubs, arcs, orders, disruptions, vehicles = _load_solver_inputs(db)
+    points = compute_pareto_frontier(
+        hubs,
+        arcs,
+        orders,
+        disruptions,
+        vehicles=vehicles,
+        churn_penalty_cents=body.churn_penalty_cents,
+        expedite_cost_multiplier=body.expedite_cost_multiplier,
+    )
+    return {"points": points, "count": len(points)}
+
+
+@app.get("/api/evals")
+def get_evals() -> dict[str, Any]:
+    return run_extraction_eval()
 
 
 @app.get("/api/audit")

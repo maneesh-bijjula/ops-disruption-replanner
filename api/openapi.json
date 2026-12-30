@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Ops Disruption Replanner API",
-    "description": "Google OR-Tools CP-SAT supply-chain disruption replanning, citation-grounded alert parsing, counterfactual simulation, and HITL approval control plane.",
-    "version": "1.0.0"
+    "description": "Google OR-Tools CP-SAT supply-chain disruption replanning, fleet/reefer constraints, Pareto frontier sweeps, citation-grounded alert parsing, adversarial evals, and HITL approval control plane.",
+    "version": "2.0.0"
   },
   "paths": {
     "/healthz": {
@@ -504,6 +504,66 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/plans/pareto": {
+      "post": {
+        "summary": "Pareto Sweep",
+        "operationId": "pareto_sweep_api_plans_pareto_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SolveWeightsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Pareto Sweep Api Plans Pareto Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/evals": {
+      "get": {
+        "summary": "Get Evals",
+        "operationId": "get_evals_api_evals_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Evals Api Evals Get"
                 }
               }
             }

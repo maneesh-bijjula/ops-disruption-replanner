@@ -49,6 +49,7 @@ class Vehicle(Base):
     capacity_units: Mapped[int] = mapped_column(Integer, nullable=False)
     max_shift_hours: Mapped[int] = mapped_column(Integer, nullable=False, default=48)
     available: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    reefer: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
 
 class ShipmentOrder(Base):
@@ -68,6 +69,7 @@ class ShipmentOrder(Base):
     assigned_arc_ids_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     assigned_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="ground")
     assigned_eta_hours: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    assigned_vehicle_id: Mapped[str] = mapped_column(String(16), nullable=False, default="")
 
 
 class DisruptionEvent(Base):
