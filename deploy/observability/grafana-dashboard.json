@@ -1,0 +1,52 @@
+{
+  "title": "Ops Disruption Replanner — CP-SAT Control Plane",
+  "uid": "ops-disruption-replanner-v1",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "tags": ["or-tools", "cp-sat", "logistics", "optimization", "sre"],
+  "panels": [
+    {
+      "id": 1,
+      "title": "CP-SAT Solve Latency p50 / p95 / p99 (ms)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        { "expr": "1000 * histogram_quantile(0.50, sum by (le) (rate(replanner_solve_duration_seconds_bucket[5m])))", "legendFormat": "p50" },
+        { "expr": "1000 * histogram_quantile(0.95, sum by (le) (rate(replanner_solve_duration_seconds_bucket[5m])))", "legendFormat": "p95" },
+        { "expr": "1000 * histogram_quantile(0.99, sum by (le) (rate(replanner_solve_duration_seconds_bucket[5m])))", "legendFormat": "p99" }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Solves by Solver Status",
+      "type": "barchart",
+      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 0 },
+      "targets": [{ "expr": "replanner_solves_total", "legendFormat": "{{status}}" }]
+    },
+    {
+      "id": 3,
+      "title": "Latest Plan Savings vs Baseline ($)",
+      "type": "stat",
+      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 0 },
+      "targets": [{ "expr": "replanner_latest_plan_savings_usd" }]
+    },
+    {
+      "id": 4,
+      "title": "HTTP Request Rate & Latency",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [{ "expr": "sum by (status) (rate(replanner_http_requests_total[1m]))", "legendFormat": "HTTP {{status}}" }]
+    },
+    {
+      "id": 5,
+      "title": "Active Disruptions & Quarantined Alerts",
+      "type": "stat",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        { "expr": "replanner_active_disruptions", "legendFormat": "active" },
+        { "expr": "replanner_injections_quarantined", "legendFormat": "quarantined" }
+      ]
+    }
+  ]
+}
