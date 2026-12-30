@@ -137,8 +137,12 @@ def test_postgres_integration() -> None:
 
     import app.db as db_mod
     import app.main as main_mod
+    import app.models as models_mod
+    import app.seed as seed_mod
 
     importlib.reload(db_mod)
+    importlib.reload(models_mod)
+    importlib.reload(seed_mod)
     importlib.reload(main_mod)
     with TestClient(main_mod.app) as c:
         r = c.get("/healthz")
