@@ -4,6 +4,8 @@ An operational supply-chain disruption replanning platform powered by **Google O
 
 Turns messy unstructured disruption reports (port strikes, road closures, carrier breakdowns) into verified structured constraints, solves **global multi-commodity fleet and corridor re-optimization** against real capacity and hub throughput limits, benchmarks **CP-SAT Optimal vs. Greedy EDF Heuristic vs. Do-Nothing Baseline**, defends against **indirect prompt injections**, and provides **human-in-the-loop (HITL) approval with atomic snapshot rollback**.
 
+**[Open Live Demo →](https://ops-disruption-replanner.onrender.com)**
+
 ![Ops Disruption Replanner control plane showing the US 8-hub network map, disrupted corridors, CP-SAT reroutes, cost comparison, and binding constraints](docs/screenshots/console.png)
 
 ## Architecture
