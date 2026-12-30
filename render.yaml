@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: ops-disruption-replanner
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: PORT
+        value: "8000"
+      - key: DATABASE_URL
+        value: sqlite:///./data/replanner.db
+      - key: SEED_ON_STARTUP
+        value: "true"

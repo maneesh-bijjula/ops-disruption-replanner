@@ -1,0 +1,29 @@
+groups:
+  - name: ops-disruption-replanner
+    rules:
+      - alert: ReplannerSolverInfeasible
+        expr: increase(replanner_solves_total{status="INFEASIBLE"}[10m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "OR-Tools CP-SAT returned INFEASIBLE"
+          description: "Disruption constraints over-constrained the network; relax hub/air limits or review active disruptions."
+
+      - alert: ReplannerSolveLatencyHigh
+        expr: histogram_quantile(0.95, sum(rate(replanner_solve_duration_seconds_bucket[5m])) by (le)) > 2.0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CP-SAT p95 solve latency exceeded 2s"
+          description: "Check order cohort size, path enumeration limits, or CPU contention."
+
+      - alert: ReplannerPromptInjectionQuarantined
+        expr: increase(replanner_injections_quarantined[15m]) >= 1
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Untrusted disruption alert quarantined for prompt injection"
+          description: "Inspect Disruption Inbox and Audit Ledger before manually entering verified constraints."
